@@ -14,6 +14,8 @@ export type LibraryTrack = {
   peaks: Float32Array | null
   duration: number
   loading: boolean
+  error?: string
+  source?: 'file' | 'link'
 }
 
 export type BatchJob = {
@@ -21,6 +23,8 @@ export type BatchJob = {
   status: 'pending' | 'processing' | 'done' | 'error'
   error?: string
 }
+
+export type ExportFormat = 'wav' | 'mp3'
 
 export type ExportProgress = {
   active: boolean
@@ -40,6 +44,7 @@ type AppState = {
   volume: number
   batchQueue: BatchJob[]
   exportProgress: ExportProgress
+  exportFormat: ExportFormat
 
   setSettings: (partial: Partial<RemixSettings>) => void
   replaceSettings: (settings: RemixSettings) => void
@@ -60,6 +65,29 @@ type AppState = {
 
   setBatchQueue: (jobs: BatchJob[]) => void
   setExportProgress: (p: ExportProgress) => void
+  setExportFormat: (f: ExportFormat) => void
+}
+
+const FORMAT_KEY = 'sr.exportFormat'
+const VOLUME_KEY = 'sr.volume'
+
+const readStored = <T,>(key: string, fallback: T, valid: (v: unknown) => boolean): T => {
+  try {
+    const raw = localStorage.getItem(key)
+    if (raw === null) return fallback
+    const v = JSON.parse(raw)
+    return valid(v) ? (v as T) : fallback
+  } catch {
+    return fallback
+  }
+}
+
+const writeStored = (key: string, value: unknown): void => {
+  try {
+    localStorage.setItem(key, JSON.stringify(value))
+  } catch {
+    // storage unavailable
+  }
 }
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -71,9 +99,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeTrackId: null,
   isPlaying: false,
   currentTime: 0,
-  volume: 1,
+  volume: readStored(VOLUME_KEY, 0.9, (v) => typeof v === 'number' && v >= 0 && v <= 1),
   batchQueue: [],
   exportProgress: null,
+  exportFormat: readStored<ExportFormat>(FORMAT_KEY, 'mp3', (v) => v === 'wav' || v === 'mp3'),
 
   setSettings: (partial) => {
     const next = clampRemixSettings({ ...get().settings, ...partial })
@@ -138,17 +167,37 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   removeTrack: (id) => {
     set((s) => {
+      const removed = s.tracks.find((t) => t.id === id)
+      if (removed?.path.startsWith('blob:')) {
+        URL.revokeObjectURL(removed.path.split('#')[0])
+      }
+      const index = s.tracks.findIndex((t) => t.id === id)
       const tracks = s.tracks.filter((t) => t.id !== id)
-      const activeTrackId =
-        s.activeTrackId === id ? tracks[0]?.id ?? null : s.activeTrackId
-      return { tracks, activeTrackId }
+      const wasActive = s.activeTrackId === id
+      const activeTrackId = wasActive
+        ? (tracks[Math.min(index, tracks.length - 1)]?.id ?? null)
+        : s.activeTrackId
+      return {
+        tracks,
+        activeTrackId,
+        ...(wasActive ? { isPlaying: false, currentTime: 0 } : {})
+      }
     })
   },
 
-  setActiveTrack: (id) => set({ activeTrackId: id, currentTime: 0 }),
+  setActiveTrack: (id) =>
+    set((s) => (s.activeTrackId === id ? {} : { activeTrackId: id, currentTime: 0 })),
   setPlaying: (v) => set({ isPlaying: v }),
   setCurrentTime: (t) => set({ currentTime: t }),
-  setVolume: (v) => set({ volume: Math.min(1, Math.max(0, v)) }),
+  setVolume: (v) => {
+    const volume = Math.min(1, Math.max(0, v))
+    writeStored(VOLUME_KEY, volume)
+    set({ volume })
+  },
   setBatchQueue: (jobs) => set({ batchQueue: jobs }),
-  setExportProgress: (p) => set({ exportProgress: p })
+  setExportProgress: (p) => set({ exportProgress: p }),
+  setExportFormat: (f) => {
+    writeStored(FORMAT_KEY, f)
+    set({ exportFormat: f })
+  }
 }))

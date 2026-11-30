@@ -123,3 +123,30 @@ export const decodeBufferToWavBuffer = async (
     }
   }
 }
+
+/**
+ * Encode WAV bytes produced by the renderer straight to an MP3 file using the
+ * bundled ffmpeg (LAME VBR V0 — near-transparent quality).
+ */
+export const encodeWavToMp3File = async (
+  wavData: ArrayBuffer,
+  outPath: string
+): Promise<void> => {
+  const dir = await mkdtemp(join(tmpdir(), 'sr-encode-'))
+  const inPath = join(dir, 'in.wav')
+  try {
+    await writeFile(inPath, Buffer.from(wavData))
+    await runFfmpeg([
+      '-y',
+      '-i',
+      inPath,
+      '-codec:a',
+      'libmp3lame',
+      '-q:a',
+      '0',
+      outPath
+    ])
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+  }
+}

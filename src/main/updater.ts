@@ -53,7 +53,9 @@ export function registerUpdaterIpc(): void {
     }
   })
   ipcMain.handle('updater:quitAndInstall', () => {
-    autoUpdater.quitAndInstall(false, true)
+    if (state.status !== 'downloaded') return false
+    // Let the renderer finish the IPC reply before the app tears down.
+    setImmediate(() => autoUpdater.quitAndInstall(false, true))
     return true
   })
 }
@@ -62,7 +64,10 @@ export function initAutoUpdater(): void {
   if (!app.isPackaged) return
 
   autoUpdater.autoDownload = true
-  autoUpdater.autoInstallOnAppQuit = true
+  // Installing silently on quit runs an elevated (per-machine) installer in the
+  // background; reopening the app while it runs gets the new launch killed or
+  // blocked. Updates install only when the user clicks "Restart now".
+  autoUpdater.autoInstallOnAppQuit = false
 
   const token =
     (typeof __UPDATE_FEED_TOKEN__ !== 'undefined' && __UPDATE_FEED_TOKEN__) ||

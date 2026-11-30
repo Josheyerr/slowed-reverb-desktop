@@ -3,74 +3,59 @@ import {
   buildEffectGraph,
   type RemixSettings
 } from '@shared/dsp'
+import { SimpleFilter, SoundTouch } from 'soundtouchjs'
 import { encodeWav } from './encodeWav'
-import { encodeMp3 } from './encodeMp3'
-
-export type RenderFormat = 'wav' | 'mp3'
+import { needsTimeStretch, pitchTempoFor } from './pitchTempo'
 
 export type RenderProgress = {
-  phase: 'processing' | 'encoding' | 'done'
+  phase: 'stretching' | 'processing' | 'encoding' | 'done'
   progress: number
 }
 
 /**
- * Offline render using the same effect graph as live preview.
- * When preservesPitch or pitchSemitones != 0, pre-processes with an
- * OfflineAudioContext + playbackRate/detune approximation, then effect graph.
- *
- * For true SoundTouch offline quality we resample in blocks via OfflineAudioContext
- * with rate adjustment. Extension-parity path (linked pitch): BufferSource.playbackRate.
+ * Offline render that matches live preview: the same SoundTouch tempo/pitch
+ * mapping, then the same effect graph. Returns 16-bit WAV bytes; MP3 encoding
+ * happens in the main process with ffmpeg.
  */
-export const renderOffline = async (
+export const renderToWav = async (
   sourceBuffer: AudioBuffer,
   settings: RemixSettings,
-  format: RenderFormat,
   onProgress?: (p: RenderProgress) => void
-): Promise<{ data: ArrayBuffer; extension: string }> => {
-  onProgress?.({ phase: 'processing', progress: 0.05 })
-
-  const processed = await processWithEffects(sourceBuffer, settings, (p) => {
-    onProgress?.({ phase: 'processing', progress: 0.05 + p * 0.7 })
-  })
-
-  onProgress?.({ phase: 'encoding', progress: 0.8 })
-
-  if (format === 'mp3') {
-    const result = await encodeMp3(processed)
-    onProgress?.({ phase: 'done', progress: 1 })
-    return result
-  }
-
-  const data = encodeWav(processed)
-  onProgress?.({ phase: 'done', progress: 1 })
-  return { data, extension: 'wav' }
-}
-
-const processWithEffects = async (
-  sourceBuffer: AudioBuffer,
-  settings: RemixSettings,
-  onProgress?: (p: number) => void
-): Promise<AudioBuffer> => {
-  const needsTimeStretch =
-    settings.preservesPitch || Math.abs(settings.pitchSemitones) > 0.001
-
-  let inputBuffer = sourceBuffer
+): Promise<ArrayBuffer> => {
+  let input = sourceBuffer
   let playbackRate = settings.playbackRate
 
-  if (needsTimeStretch) {
-    // Pre-render pitch/tempo via OfflineAudioContext + detune/rate split:
-    // tempo via duration scaling, pitch via detune on a rate-compensated source
-    inputBuffer = await renderPitchTempo(sourceBuffer, settings)
+  if (needsTimeStretch(settings)) {
+    input = await timeStretch(sourceBuffer, settings, (p) =>
+      onProgress?.({ phase: 'stretching', progress: p * 0.5 })
+    )
     playbackRate = 1
-    onProgress?.(0.35)
   }
 
-  const duration = inputBuffer.duration / playbackRate + settings.decaySeconds
-  const sampleRate = inputBuffer.sampleRate
-  const length = Math.ceil(duration * sampleRate)
+  onProgress?.({ phase: 'processing', progress: 0.55 })
+  const processed = await applyEffects(input, settings, playbackRate)
+
+  onProgress?.({ phase: 'encoding', progress: 0.85 })
+  // Let the progress bar paint before the (synchronous) encode.
+  await nextFrame()
+  const wav = encodeWav(processed)
+  onProgress?.({ phase: 'done', progress: 1 })
+  return wav
+}
+
+const nextFrame = (): Promise<void> =>
+  new Promise((r) => setTimeout(r, 0))
+
+const applyEffects = async (
+  input: AudioBuffer,
+  settings: RemixSettings,
+  playbackRate: number
+): Promise<AudioBuffer> => {
+  const seconds = input.duration / playbackRate + settings.decaySeconds
+  const sampleRate = input.sampleRate
   const offline = new OfflineAudioContext(
-    inputBuffer.numberOfChannels,
-    length,
+    Math.max(2, input.numberOfChannels),
+    Math.ceil(seconds * sampleRate),
     sampleRate
   )
 
@@ -78,57 +63,108 @@ const processWithEffects = async (
   applyRemixSettings(graph, settings, false)
 
   const source = offline.createBufferSource()
-  source.buffer = inputBuffer
+  source.buffer = input
   source.playbackRate.value = playbackRate
   source.connect(graph.input)
   graph.output.connect(offline.destination)
   source.start(0)
 
-  onProgress?.(0.5)
   const rendered = await offline.startRendering()
-  onProgress?.(1)
   graph.dispose()
-  return rendered
+  return trimTrailingSilence(rendered)
+}
+
+/** Drop the silent end of the reverb tail (keeps a short fade margin). */
+const trimTrailingSilence = (buffer: AudioBuffer): AudioBuffer => {
+  const threshold = 1e-4
+  let last = 0
+  for (let c = 0; c < buffer.numberOfChannels; c++) {
+    const data = buffer.getChannelData(c)
+    for (let i = data.length - 1; i > last; i--) {
+      if (Math.abs(data[i]) > threshold) {
+        last = i
+        break
+      }
+    }
+  }
+  const keep = Math.min(buffer.length, last + Math.round(buffer.sampleRate * 0.25))
+  if (keep >= buffer.length - 1) return buffer
+  const out = new AudioBuffer({
+    length: Math.max(1, keep),
+    numberOfChannels: buffer.numberOfChannels,
+    sampleRate: buffer.sampleRate
+  })
+  for (let c = 0; c < buffer.numberOfChannels; c++) {
+    out.copyToChannel(buffer.getChannelData(c).subarray(0, keep), c)
+  }
+  return out
 }
 
 /**
- * Approximate independent pitch + tempo for offline.
- * - preservesPitch: stretch duration by rate, keep pitch (playbackRate + inverse detune)
- * - pitchSemitones: additional detune
+ * Independent tempo + pitch using SoundTouch (same algorithm as live preview).
+ * Processes in chunks and yields so the UI stays responsive.
  */
-const renderPitchTempo = async (
+const timeStretch = async (
   buffer: AudioBuffer,
-  settings: RemixSettings
+  settings: RemixSettings,
+  onProgress?: (p: number) => void
 ): Promise<AudioBuffer> => {
-  const tempo = settings.playbackRate
-  const pitchRatio = Math.pow(2, settings.pitchSemitones / 12)
+  const { tempo, pitch } = pitchTempoFor(settings)
+  const st = new SoundTouch()
+  st.tempo = tempo
+  st.pitch = pitch
 
-  // Output duration scales with tempo
-  const outDuration = buffer.duration / tempo
-  const length = Math.ceil(outDuration * buffer.sampleRate)
-  const offline = new OfflineAudioContext(
-    buffer.numberOfChannels,
-    length,
-    buffer.sampleRate
-  )
-
-  const source = offline.createBufferSource()
-  source.buffer = buffer
-
-  if (settings.preservesPitch) {
-    // Chromium preservesPitch equivalent: change speed without pitch
-    // BufferSource can't do this natively — use playbackRate for tempo and
-    // compensate pitch with detune (cents). Changing rate by R multiplies pitch
-    // by R; detune by -1200*log2(R) restores pitch, then add pitchSemitones.
-    source.playbackRate.value = tempo
-    const compensateCents = -1200 * Math.log2(tempo)
-    source.detune.value = compensateCents + settings.pitchSemitones * 100
-  } else {
-    // Linked rate already applied elsewhere; here only pitch offset at rate 1
-    source.playbackRate.value = tempo * pitchRatio
+  const left = buffer.getChannelData(0)
+  const right = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : left
+  const inLength = buffer.length
+  // SoundTouch holds back its last ~16k input frames; pad with silence so the
+  // end of the song is not cut off, then trim to the exact expected length.
+  const pad = 8192 * 4
+  const source = {
+    extract(target: Float32Array, numFrames: number, position: number): number {
+      const available = inLength + pad - position
+      const n = Math.max(0, Math.min(numFrames, available))
+      for (let i = 0; i < n; i++) {
+        const idx = position + i
+        const inRange = idx < inLength
+        target[i * 2] = inRange ? left[idx] : 0
+        target[i * 2 + 1] = inRange ? right[idx] : 0
+      }
+      return n
+    }
   }
 
-  source.connect(offline.destination)
-  source.start(0)
-  return offline.startRendering()
+  const filter = new SimpleFilter(source, st)
+  const outLength = Math.ceil(inLength / tempo)
+  const outL = new Float32Array(outLength)
+  const outR = new Float32Array(outLength)
+  const chunk = 16384
+  const scratch = new Float32Array(chunk * 2)
+  let written = 0
+  let iterations = 0
+
+  while (written < outLength) {
+    const got = filter.extract(scratch, chunk)
+    if (got === 0) break
+    const n = Math.min(got, outLength - written)
+    for (let i = 0; i < n; i++) {
+      outL[written + i] = scratch[i * 2]
+      outR[written + i] = scratch[i * 2 + 1]
+    }
+    written += n
+    if (++iterations % 12 === 0) {
+      onProgress?.(written / outLength)
+      await nextFrame()
+    }
+  }
+
+  const out = new AudioBuffer({
+    length: outLength,
+    numberOfChannels: 2,
+    sampleRate: buffer.sampleRate
+  })
+  out.copyToChannel(outL, 0)
+  out.copyToChannel(outR, 1)
+  onProgress?.(1)
+  return out
 }

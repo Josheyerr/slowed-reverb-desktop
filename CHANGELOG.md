@@ -5,6 +5,25 @@ All notable changes to **Slowed + Reverb** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.9] — 2026-11-29
+
+### Fixed
+- App sometimes needed several clicks to open. Only one copy can run now (opening it again focuses the existing window), the window always appears even if loading is slow, and startup no longer waits on downloading web fonts.
+- Updates no longer install silently in the background when you close the app — click **Restart now** to update.
+- Exports with **Keep original pitch** or a pitch shift now match the preview (previously the speed change was lost).
+- MP3 export now uses ffmpeg (high-quality VBR) instead of silently falling back to WAV.
+- Drag-and-drop of files works properly again.
+- A/B compare and speed changes during playback now take effect immediately without the playhead drifting.
+- Removing the playing track stops playback; reverb size changes no longer stutter.
+- Batch export respects the chosen format and no longer overwrites tracks with the same name.
+- Downloaded YouTube/TikTok audio is cleaned out of the temp folder when the app closes.
+- Old or damaged preset files no longer break presets.
+
+### Changed
+- Brand-new interface: big seekable waveform, preset cards, grouped effects with per-slider reset, export panel with MP3/WAV choice, player bar with Remix/Original switch.
+- Drop files anywhere on the window.
+- Keyboard shortcuts: Space, ←/→, B, Ctrl+O, Ctrl+E.
+
 ## [1.0.8] — 2026-08-06
 
 ### Added

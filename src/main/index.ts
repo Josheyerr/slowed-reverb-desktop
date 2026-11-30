@@ -5,28 +5,58 @@ import { existsSync } from 'fs'
 import { AUDIO_EXTENSIONS_UNIQUE } from '../shared/audioFormats'
 import {
   decodeBufferToWavBuffer,
-  decodeFileToWavBuffer
+  decodeFileToWavBuffer,
+  encodeWavToMp3File
 } from './audio/ffmpegDecode'
 import { downloadMediaAudio } from './audio/youtubeDownload'
+import { cleanupDownloadTempsSync } from './audio/tempDownloads'
 import { initAutoUpdater, registerUpdaterIpc } from './updater'
 
 const PRESETS_FILE = 'custom-presets.json'
 
 const isDev = !app.isPackaged
 
+// Keep dev runs from sharing (and locking) the installed app's profile/cache.
+if (isDev) {
+  app.setPath('userData', `${app.getPath('userData')}-dev`)
+}
+
+let mainWindow: BrowserWindow | null = null
+
+/**
+ * Only one copy of the app may run. Without this, a second launch (or the
+ * relaunch after an auto-update) starts another process that fights over the
+ * same Chromium cache folder and its window can fail to appear — which is
+ * what made the app need several clicks to open.
+ */
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      if (app.isReady()) mainWindow = createWindow()
+      return
+    }
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+  })
+}
+
 function createWindow(): BrowserWindow {
-  const mainWindow = new BrowserWindow({
-    width: 1280,
-    height: 800,
-    minWidth: 960,
+  const win = new BrowserWindow({
+    width: 1320,
+    height: 840,
+    minWidth: 980,
     minHeight: 640,
     show: false,
-    backgroundColor: '#0a0a0c',
+    backgroundColor: '#0b0a10',
     titleBarStyle: 'hidden',
     titleBarOverlay: {
-      color: '#0a0a0c',
-      symbolColor: '#e8e6f0',
-      height: 36
+      color: '#0b0a10',
+      symbolColor: '#cfcbe0',
+      height: 40
     },
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -36,22 +66,52 @@ function createWindow(): BrowserWindow {
     }
   })
 
-  mainWindow.on('ready-to-show', () => {
-    mainWindow.show()
+  let shown = false
+  const reveal = (): void => {
+    if (shown || win.isDestroyed()) return
+    shown = true
+    win.show()
+  }
+  win.once('ready-to-show', reveal)
+  // Never leave an invisible window behind if the first paint is slow or the
+  // renderer stalls — show it anyway after a short grace period.
+  setTimeout(reveal, 2500)
+
+  win.webContents.on('did-fail-load', (_e, code, desc) => {
+    console.error(`Renderer failed to load (${code}): ${desc}`)
+    reveal()
   })
 
-  mainWindow.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
+  win.webContents.on('render-process-gone', (_e, details) => {
+    console.error('Renderer process gone:', details.reason)
+    if (details.reason !== 'clean-exit' && !win.isDestroyed()) {
+      win.webContents.reload()
+    }
+  })
+
+  win.webContents.setWindowOpenHandler((details) => {
+    if (/^https?:\/\//i.test(details.url)) void shell.openExternal(details.url)
     return { action: 'deny' }
   })
 
+  // Block in-app navigation (e.g. dropping a file onto the window outside the drop zone).
+  win.webContents.on('will-navigate', (e, url) => {
+    const devUrl = process.env['ELECTRON_RENDERER_URL']
+    if (devUrl && url.startsWith(devUrl)) return
+    e.preventDefault()
+  })
+
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null
+  })
+
   if (isDev && process.env['ELECTRON_RENDERER_URL']) {
-    mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
+    void win.loadURL(process.env['ELECTRON_RENDERER_URL'])
   } else {
-    mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
+    void win.loadFile(join(__dirname, '../renderer/index.html'))
   }
 
-  return mainWindow
+  return win
 }
 
 function presetsPath(): string {
@@ -64,10 +124,7 @@ function registerIpc(): void {
       title: 'Import audio',
       properties: ['openFile', 'multiSelections'],
       filters: [
-        {
-          name: 'Audio',
-          extensions: AUDIO_EXTENSIONS_UNIQUE
-        },
+        { name: 'Audio & video', extensions: AUDIO_EXTENSIONS_UNIQUE },
         { name: 'All Files', extensions: ['*'] }
       ]
     })
@@ -84,18 +141,22 @@ function registerIpc(): void {
     return result.filePaths[0]
   })
 
-  ipcMain.handle('dialog:saveAudioFile', async (_e, defaultName: string) => {
-    const result = await dialog.showSaveDialog({
-      title: 'Export processed audio',
-      defaultPath: defaultName,
-      filters: [
-        { name: 'WAV', extensions: ['wav'] },
-        { name: 'MP3', extensions: ['mp3'] }
-      ]
-    })
-    if (result.canceled || !result.filePath) return null
-    return result.filePath
-  })
+  ipcMain.handle(
+    'dialog:saveAudioFile',
+    async (_e, defaultName: string, format: 'wav' | 'mp3' = 'wav') => {
+      const filters =
+        format === 'mp3'
+          ? [{ name: 'MP3', extensions: ['mp3'] }]
+          : [{ name: 'WAV', extensions: ['wav'] }]
+      const result = await dialog.showSaveDialog({
+        title: 'Export processed audio',
+        defaultPath: join(app.getPath('downloads'), defaultName),
+        filters
+      })
+      if (result.canceled || !result.filePath) return null
+      return result.filePath
+    }
+  )
 
   ipcMain.handle('fs:readFile', async (_e, filePath: string) => {
     const buf = await readFile(filePath)
@@ -121,6 +182,14 @@ function registerIpc(): void {
     }
   )
 
+  ipcMain.handle(
+    'audio:writeMp3',
+    async (_e, wavData: ArrayBuffer, outPath: string) => {
+      await encodeWavToMp3File(wavData, outPath)
+      return true
+    }
+  )
+
   ipcMain.handle('youtube:importFromUrl', async (_e, url: string) => {
     return downloadMediaAudio(url)
   })
@@ -130,7 +199,8 @@ function registerIpc(): void {
     if (!existsSync(path)) return []
     try {
       const raw = await readFile(path, 'utf-8')
-      return JSON.parse(raw)
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? parsed : []
     } catch {
       return []
     }
@@ -150,16 +220,22 @@ function registerIpc(): void {
   registerUpdaterIpc()
 }
 
-app.whenReady().then(() => {
-  registerIpc()
-  createWindow()
-  initAutoUpdater()
+if (gotLock) {
+  app.whenReady().then(() => {
+    registerIpc()
+    mainWindow = createWindow()
+    initAutoUpdater()
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) mainWindow = createWindow()
+    })
   })
-})
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit()
-})
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit()
+  })
+
+  app.on('will-quit', () => {
+    cleanupDownloadTempsSync()
+  })
+}

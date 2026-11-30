@@ -8,7 +8,6 @@ import {
 } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { toastMotion, springSnappy } from '../../motion'
-import './Toast.css'
 
 export type ToastItem = {
   id: string

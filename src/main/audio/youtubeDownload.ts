@@ -5,6 +5,7 @@ import { tmpdir } from 'os'
 import { basename, dirname, join } from 'path'
 import { getFfmpegPath } from './ffmpegDecode'
 import { downloadTikTokViaSsstik } from './tiktokSsstik'
+import { DOWNLOAD_TEMP_PREFIX, registerDownloadTempDir } from './tempDownloads'
 
 export type MediaDownloadResult = {
   filePath: string
@@ -130,13 +131,16 @@ export const downloadMediaAudio = async (
     throw new Error('Only YouTube and TikTok URLs are supported')
   }
 
-  const dir = await mkdtemp(join(tmpdir(), 'sr-yt-'))
-  const ffmpegDir = dirname(getFfmpegPath())
-  const outTemplate = join(dir, '%(title).200B.%(ext)s')
+  const dir = await mkdtemp(join(tmpdir(), DOWNLOAD_TEMP_PREFIX))
+  // Removed when the app quits (the renderer reads the file right after import).
+  registerDownloadTempDir(dir)
 
   if (isTikTokHost(host)) {
     return await downloadTikTokViaSsstik(trimmed, dir)
   }
+
+  const ffmpegDir = dirname(getFfmpegPath())
+  const outTemplate = join(dir, '%(title).200B.%(ext)s')
 
   await runYtDlp([
     '--no-playlist',

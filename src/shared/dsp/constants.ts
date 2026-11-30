@@ -68,33 +68,31 @@ export const DEFAULT_SETTINGS: RemixSettings = {
   eqBands: DEFAULT_EQ_BANDS.map((b) => ({ ...b }))
 }
 
+/** Clamp; non-finite input (NaN, undefined from old preset files) falls back to `min`. */
 export const clamp = (value: number, min: number, max: number): number =>
-  Math.min(Math.max(value, min), max)
+  Number.isFinite(value) ? Math.min(Math.max(value, min), max) : min
 
-export const clampRemixSettings = (settings: RemixSettings): RemixSettings => ({
-  playbackRate: clamp(settings.playbackRate, MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE),
-  reverbWetMix: clamp(settings.reverbWetMix, MIN_REVERB_WET_MIX, MAX_REVERB_WET_MIX),
-  lowBandDecibels: clamp(
-    settings.lowBandDecibels,
-    MIN_LOW_BAND_DECIBELS,
-    MAX_LOW_BAND_DECIBELS
-  ),
-  preservesPitch: Boolean(settings.preservesPitch),
-  decaySeconds: clamp(settings.decaySeconds, MIN_DECAY_SECONDS, MAX_DECAY_SECONDS),
-  preDelaySeconds: clamp(
-    settings.preDelaySeconds,
-    MIN_PRE_DELAY_SECONDS,
-    MAX_PRE_DELAY_SECONDS
-  ),
-  pitchSemitones: clamp(
-    settings.pitchSemitones,
-    MIN_PITCH_SEMITONES,
-    MAX_PITCH_SEMITONES
-  ),
-  eqBands: settings.eqBands.map((band) => ({
-    ...band,
-    gain: clamp(band.gain, -12, 12),
-    frequency: clamp(band.frequency, 20, 20000),
-    Q: clamp(band.Q, 0.1, 10)
-  }))
-})
+const clampOr = (value: unknown, min: number, max: number, fallback: number): number =>
+  typeof value === 'number' && Number.isFinite(value) ? clamp(value, min, max) : fallback
+
+export const clampRemixSettings = (settings: RemixSettings): RemixSettings => {
+  const d = DEFAULT_SETTINGS
+  const bands = Array.isArray(settings.eqBands) && settings.eqBands.length
+    ? settings.eqBands
+    : DEFAULT_EQ_BANDS
+  return {
+    playbackRate: clampOr(settings.playbackRate, MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE, d.playbackRate),
+    reverbWetMix: clampOr(settings.reverbWetMix, MIN_REVERB_WET_MIX, MAX_REVERB_WET_MIX, d.reverbWetMix),
+    lowBandDecibels: clampOr(settings.lowBandDecibels, MIN_LOW_BAND_DECIBELS, MAX_LOW_BAND_DECIBELS, d.lowBandDecibels),
+    preservesPitch: Boolean(settings.preservesPitch),
+    decaySeconds: clampOr(settings.decaySeconds, MIN_DECAY_SECONDS, MAX_DECAY_SECONDS, d.decaySeconds),
+    preDelaySeconds: clampOr(settings.preDelaySeconds, MIN_PRE_DELAY_SECONDS, MAX_PRE_DELAY_SECONDS, d.preDelaySeconds),
+    pitchSemitones: clampOr(settings.pitchSemitones, MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES, 0),
+    eqBands: bands.map((band) => ({
+      ...band,
+      gain: clampOr(band.gain, -12, 12, 0),
+      frequency: clampOr(band.frequency, 20, 20000, 1000),
+      Q: clampOr(band.Q, 0.1, 10, 1)
+    }))
+  }
+}

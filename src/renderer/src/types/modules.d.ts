@@ -23,6 +23,15 @@ declare module 'soundtouchjs' {
     pitch: number
     rate: number
   }
+
+  export interface SampleSource {
+    extract(target: Float32Array, numFrames: number, position: number): number
+  }
+
+  export class SimpleFilter {
+    constructor(source: SampleSource, pipe: SoundTouch, onEnd?: () => void)
+    extract(target: Float32Array, numFrames: number): number
+  }
 }
 
 declare module 'lamejs' {

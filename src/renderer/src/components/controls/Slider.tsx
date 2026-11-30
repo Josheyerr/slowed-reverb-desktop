@@ -1,7 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { motion } from 'framer-motion'
-import { springSnappy } from '../../motion'
-import './Slider.css'
 
 type Props = {
   value: number
@@ -12,8 +9,12 @@ type Props = {
   label: string
   displayValue: string
   disabled?: boolean
+  /** Value restored on double-click. */
+  defaultValue?: number
+  /** Draw the fill from this value (e.g. 0 for ±dB sliders). */
+  origin?: number
   /**
-   * Scale applied when editing (e.g. 100 for 0–1 wet → percent,
+   * Scale applied when typing a value (e.g. 100 for 0–1 → percent,
    * 1000 for seconds → ms). Defaults to 1.
    */
   editScale?: number
@@ -22,9 +23,7 @@ type Props = {
 const decimalsForStep = (step: number): number => {
   if (step >= 1) return 0
   const s = step.toString()
-  if (s.includes('e-')) {
-    return Number(s.split('e-')[1]) || 2
-  }
+  if (s.includes('e-')) return Number(s.split('e-')[1]) || 2
   const i = s.indexOf('.')
   return i >= 0 ? s.length - i - 1 : 2
 }
@@ -38,6 +37,8 @@ export function Slider({
   label,
   displayValue,
   disabled,
+  defaultValue,
+  origin,
   editScale = 1
 }: Props) {
   const trackRef = useRef<HTMLDivElement>(null)
@@ -45,86 +46,120 @@ export function Slider({
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState('')
   const [dragging, setDragging] = useState(false)
-  const percent = (value - min) / (max - min || 1)
+  const span = max - min || 1
+  const pct = (v: number) => Math.min(1, Math.max(0, (v - min) / span)) * 100
+  const percent = pct(value)
+  const originPct = pct(origin ?? min)
+  const fillLeft = Math.min(originPct, percent)
+  const fillWidth = Math.abs(percent - originPct)
+  const changed = defaultValue !== undefined && Math.abs(value - defaultValue) > step / 2
 
   const snap = useCallback(
     (n: number) => {
-      let next = n
-      if (step) next = Math.round(next / step) * step
-      // avoid float junk like 0.30000000004
-      const d = decimalsForStep(step)
-      next = Number(next.toFixed(d))
+      let next = step ? Math.round((n - min) / step) * step + min : n
+      next = Number(next.toFixed(decimalsForStep(step)))
       return Math.min(max, Math.max(min, next))
     },
     [max, min, step]
   )
 
-  const updateFromClientX = useCallback(
-    (clientX: number) => {
-      const el = trackRef.current
-      if (!el || disabled) return
-      const { left, width } = el.getBoundingClientRect()
-      const ratio = Math.min(1, Math.max(0, (clientX - left) / width))
-      const next = min + ratio * (max - min)
-      onChange(snap(next))
+  const emit = useCallback(
+    (n: number) => {
+      const next = snap(n)
+      if (next !== value) onChange(next)
     },
-    [disabled, max, min, onChange, snap]
+    [onChange, snap, value]
   )
 
-  const onPointerDown = (e: React.PointerEvent) => {
-    if (disabled) return
+  const updateFromClientX = (clientX: number) => {
+    const el = trackRef.current
+    if (!el || disabled) return
+    const { left, width } = el.getBoundingClientRect()
+    const ratio = Math.min(1, Math.max(0, (clientX - left) / width))
+    emit(min + ratio * span)
+  }
+
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (disabled || e.button !== 0) return
     e.currentTarget.setPointerCapture(e.pointerId)
+    e.currentTarget.focus()
     setDragging(true)
     updateFromClientX(e.clientX)
   }
 
-  const onPointerMove = (e: React.PointerEvent) => {
+  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!e.currentTarget.hasPointerCapture(e.pointerId)) return
     updateFromClientX(e.clientX)
   }
 
-  const onPointerUp = (e: React.PointerEvent) => {
+  const endDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId)
     }
     setDragging(false)
   }
 
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (disabled) return
+    const big = (max - min) / 10
+    const delta: Record<string, number> = {
+      ArrowRight: step,
+      ArrowUp: step,
+      ArrowLeft: -step,
+      ArrowDown: -step,
+      PageUp: big,
+      PageDown: -big
+    }
+    if (e.key in delta) {
+      e.preventDefault()
+      e.stopPropagation()
+      emit(value + delta[e.key] * (e.shiftKey ? 10 : 1))
+    } else if (e.key === 'Home') {
+      e.preventDefault()
+      emit(min)
+    } else if (e.key === 'End') {
+      e.preventDefault()
+      emit(max)
+    }
+  }
+
   const startEdit = () => {
     if (disabled) return
-    const scaled = value * editScale
     const d = decimalsForStep(step * editScale)
-    setDraft(Number(scaled.toFixed(d)).toString())
+    setDraft(Number((value * editScale).toFixed(d)).toString())
     setEditing(true)
   }
 
   useEffect(() => {
     if (!editing) return
-    const el = inputRef.current
-    if (!el) return
-    el.focus()
-    el.select()
+    inputRef.current?.focus()
+    inputRef.current?.select()
   }, [editing])
 
   const commitEdit = () => {
     setEditing(false)
     const cleaned = draft.trim().replace(/[^\d.+\-eE]/g, '')
-    if (!cleaned || cleaned === '+' || cleaned === '-' || cleaned === '.') {
-      return
-    }
     const parsed = Number(cleaned)
-    if (!Number.isFinite(parsed)) return
-    onChange(snap(parsed / editScale))
-  }
-
-  const cancelEdit = () => {
-    setEditing(false)
+    if (!cleaned || !Number.isFinite(parsed)) return
+    emit(parsed / editScale)
   }
 
   return (
     <div className={`slider-field ${disabled ? 'is-disabled' : ''}`}>
       <div className="slider-field__meta">
-        <span>{label}</span>
+        <span className="slider-field__label">
+          {label}
+          {changed ? (
+            <button
+              type="button"
+              className="slider-field__reset"
+              title="Reset to default"
+              onClick={() => defaultValue !== undefined && onChange(defaultValue)}
+            >
+              reset
+            </button>
+          ) : null}
+        </span>
         {editing ? (
           <input
             ref={inputRef}
@@ -136,12 +171,13 @@ export function Slider({
             onChange={(e) => setDraft(e.target.value)}
             onBlur={commitEdit}
             onKeyDown={(e) => {
+              e.stopPropagation()
               if (e.key === 'Enter') {
                 e.preventDefault()
                 commitEdit()
               } else if (e.key === 'Escape') {
                 e.preventDefault()
-                cancelEdit()
+                setEditing(false)
               }
             }}
           />
@@ -162,27 +198,28 @@ export function Slider({
         ref={trackRef}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
-        onPointerCancel={onPointerUp}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onKeyDown={onKeyDown}
+        onDoubleClick={() => defaultValue !== undefined && onChange(defaultValue)}
         role="slider"
         aria-valuemin={min}
         aria-valuemax={max}
         aria-valuenow={value}
+        aria-valuetext={displayValue}
         aria-label={label}
-        tabIndex={0}
+        aria-disabled={disabled}
+        tabIndex={disabled ? -1 : 0}
       >
         <div className="slider__track">
-          <div className="slider__fill" style={{ width: `${percent * 100}%` }} />
-          <motion.div
-            className="slider__handle"
-            style={{ left: `${percent * 100}%` }}
-            animate={{
-              x: '-50%',
-              y: '-50%',
-              scale: dragging ? 1.18 : 1
-            }}
-            transition={springSnappy}
+          <div
+            className="slider__fill"
+            style={{ left: `${fillLeft}%`, width: `${fillWidth}%` }}
           />
+          {origin !== undefined ? (
+            <div className="slider__origin" style={{ left: `${originPct}%` }} />
+          ) : null}
+          <div className="slider__handle" style={{ left: `${percent}%` }} />
         </div>
       </div>
     </div>

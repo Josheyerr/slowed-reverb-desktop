@@ -1,162 +1,147 @@
 import { useEffect, useRef, useState } from 'react'
-import { motion } from 'framer-motion'
 import { useAppStore } from '../../store/appStore'
-import { builtinPresetList } from '@shared/presets'
-import { createCustomPreset } from '@shared/presets'
-import { pressable, springSnappy } from '../../motion'
-import './PresetsBar.css'
+import { builtinPresetList, createCustomPreset } from '@shared/presets'
+import { PRESETS } from '@shared/dsp'
+import type { RemixSettings } from '@shared/dsp'
+import { Icon } from '../ui/Icon'
+import { useToast } from '../ui/Toast'
+
+const describe = (s: RemixSettings): string => {
+  const parts = [`${s.playbackRate.toFixed(2)}×`]
+  if (s.reverbWetMix > 0) parts.push(`${Math.round(s.reverbWetMix * 100)}% reverb`)
+  if (s.lowBandDecibels > 0) parts.push(`+${s.lowBandDecibels.toFixed(0)} dB bass`)
+  if (s.pitchSemitones) parts.push(`${s.pitchSemitones > 0 ? '+' : ''}${s.pitchSemitones} st`)
+  if (parts.length === 1 && s.playbackRate === 1) return 'No effects'
+  return parts.join(' · ')
+}
 
 export function PresetsBar() {
-  const {
-    activePresetId,
-    customPresets,
-    settings,
-    applyBuiltinPreset,
-    applyCustomPreset,
-    upsertCustomPreset,
-    deleteCustomPreset
-  } = useAppStore()
+  const activePresetId = useAppStore((s) => s.activePresetId)
+  const customPresets = useAppStore((s) => s.customPresets)
+  const applyBuiltinPreset = useAppStore((s) => s.applyBuiltinPreset)
+  const applyCustomPreset = useAppStore((s) => s.applyCustomPreset)
+  const upsertCustomPreset = useAppStore((s) => s.upsertCustomPreset)
+  const deleteCustomPreset = useAppStore((s) => s.deleteCustomPreset)
 
+  const { pushToast } = useToast()
   const [saving, setSaving] = useState(false)
-  const [nameDraft, setNameDraft] = useState('')
-  const [pendingDeleteKey, setPendingDeleteKey] = useState<string | null>(null)
+  const [name, setName] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     if (saving) inputRef.current?.focus()
   }, [saving])
 
-  useEffect(() => {
-    if (!pendingDeleteKey) return
-    const clear = () => setPendingDeleteKey(null)
-    window.addEventListener('click', clear)
-    return () => window.removeEventListener('click', clear)
-  }, [pendingDeleteKey])
-
-  const openSaveForm = () => {
-    setPendingDeleteKey(null)
-    setNameDraft('')
-    setSaving(true)
-  }
-
-  const cancelSave = () => {
+  const commit = () => {
+    const trimmed = name.trim()
+    if (!trimmed) return
+    upsertCustomPreset(createCustomPreset(trimmed, useAppStore.getState().settings))
     setSaving(false)
-    setNameDraft('')
-  }
-
-  const commitSave = () => {
-    const name = nameDraft.trim()
-    if (!name) return
-    upsertCustomPreset(createCustomPreset(name, settings))
-    setSaving(false)
-    setNameDraft('')
+    setName('')
   }
 
   return (
-    <div className="presets-bar">
-      <div className="presets-bar__list">
+    <div className="presets" aria-label="Presets">
+      <div className="presets__head">
+        <h2>Presets</h2>
+        {activePresetId === null ? <span className="presets__dirty">Custom settings</span> : null}
+      </div>
+      <div className="presets__grid">
         {builtinPresetList.map((p) => (
-          <motion.button
+          <button
             key={p.id}
             type="button"
-            className={`chip ${activePresetId === p.id ? 'is-active' : ''}`}
-            whileHover={{ scale: 1.04 }}
-            whileTap={{ scale: 0.96 }}
-            transition={springSnappy}
-            onClick={() => {
-              setPendingDeleteKey(null)
-              applyBuiltinPreset(p.id)
+            className={`preset preset--${p.id} ${activePresetId === p.id ? 'is-active' : ''}`}
+            onClick={() => applyBuiltinPreset(p.id)}
+            aria-pressed={activePresetId === p.id}
+          >
+            <strong>{p.name}</strong>
+            <span>{describe(PRESETS[p.id])}</span>
+          </button>
+        ))}
+
+        {customPresets.map((p) => (
+          <div
+            key={p.key}
+            className={`preset preset--custom ${activePresetId === p.key ? 'is-active' : ''}`}
+          >
+            <button
+              type="button"
+              className="preset__apply"
+              onClick={() => applyCustomPreset(p.key)}
+              aria-pressed={activePresetId === p.key}
+            >
+              <strong>{p.name}</strong>
+              <span>{describe(p)}</span>
+            </button>
+            <button
+              type="button"
+              className="preset__delete"
+              aria-label={`Delete preset ${p.name}`}
+              title="Delete preset"
+              onClick={() => {
+                const wasActive = useAppStore.getState().activePresetId === p.key
+                deleteCustomPreset(p.key)
+                pushToast({
+                  message: `Deleted preset “${p.name}”`,
+                  actionLabel: 'Undo',
+                  onAction: () => {
+                    const current = useAppStore.getState().activePresetId
+                    upsertCustomPreset(p)
+                    if (!wasActive) useAppStore.setState({ activePresetId: current })
+                  }
+                })
+              }}
+            >
+              <Icon name="close" size={12} />
+            </button>
+          </div>
+        ))}
+
+        {saving ? (
+          <form
+            className="preset preset--form"
+            onSubmit={(e) => {
+              e.preventDefault()
+              commit()
             }}
           >
-            {p.name}
-          </motion.button>
-        ))}
-        {customPresets.map((p) => {
-          const pendingDelete = pendingDeleteKey === p.key
-          return (
-            <motion.button
-              key={p.key}
-              type="button"
-              className={`chip chip--custom ${activePresetId === p.key ? 'is-active' : ''} ${pendingDelete ? 'is-pending-delete' : ''}`}
-              whileHover={{ scale: 1.04 }}
-              whileTap={{ scale: 0.96 }}
-              transition={springSnappy}
-              onClick={(e) => {
-                e.stopPropagation()
-                if (pendingDelete) {
-                  deleteCustomPreset(p.key)
-                  setPendingDeleteKey(null)
-                  return
-                }
-                setPendingDeleteKey(null)
-                applyCustomPreset(p.key)
-              }}
-              onContextMenu={(e) => {
-                e.preventDefault()
-                e.stopPropagation()
-                setSaving(false)
-                setPendingDeleteKey(p.key)
-              }}
-              title={
-                pendingDelete
-                  ? 'Click again to delete'
-                  : 'Right-click to delete'
-              }
-            >
-              {pendingDelete ? `Delete “${p.name}”?` : p.name}
-            </motion.button>
-          )
-        })}
-        {saving ? (
-          <div className="presets-bar__save-form" onClick={(e) => e.stopPropagation()}>
             <input
               ref={inputRef}
-              className="presets-bar__name-input"
-              type="text"
-              value={nameDraft}
-              placeholder="Preset name"
+              value={name}
               maxLength={40}
-              onChange={(e) => setNameDraft(e.target.value)}
+              placeholder="Preset name"
+              aria-label="Preset name"
+              onChange={(e) => setName(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  commitSave()
-                } else if (e.key === 'Escape') {
-                  e.preventDefault()
-                  cancelSave()
+                e.stopPropagation()
+                if (e.key === 'Escape') {
+                  setSaving(false)
+                  setName('')
                 }
               }}
             />
-            <motion.button
-              type="button"
-              className="chip chip--confirm"
-              disabled={!nameDraft.trim()}
-              onClick={commitSave}
-              {...pressable}
-              transition={springSnappy}
-            >
-              Save
-            </motion.button>
-            <motion.button
-              type="button"
-              className="chip chip--ghost"
-              onClick={cancelSave}
-              {...pressable}
-              transition={springSnappy}
-            >
-              Cancel
-            </motion.button>
-          </div>
+            <div className="preset__form-actions">
+              <button type="submit" className="btn btn--primary btn--xs" disabled={!name.trim()}>
+                Save
+              </button>
+              <button
+                type="button"
+                className="btn btn--ghost btn--xs"
+                onClick={() => {
+                  setSaving(false)
+                  setName('')
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
         ) : (
-          <motion.button
-            type="button"
-            className="chip chip--ghost"
-            onClick={openSaveForm}
-            {...pressable}
-            transition={springSnappy}
-          >
-            + Save
-          </motion.button>
+          <button type="button" className="preset preset--add" onClick={() => setSaving(true)}>
+            <Icon name="plus" size={16} />
+            <span>Save current as preset</span>
+          </button>
         )}
       </div>
     </div>

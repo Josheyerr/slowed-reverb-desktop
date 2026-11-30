@@ -6,49 +6,51 @@ import {
   type RemixSettings
 } from '@shared/dsp'
 import { PitchShifter } from 'soundtouchjs'
-
-type EngineState = {
-  buffer: AudioBuffer | null
-  playing: boolean
-  startedAt: number
-  offset: number
-  duration: number
-}
+import { pitchTempoFor } from './pitchTempo'
 
 /**
- * Live preview engine. Extension-parity path uses AudioBufferSourceNode.playbackRate
- * when pitch is linked. SoundTouch (PitchShifter) handles preservesPitch and
- * independent pitchSemitones.
+ * Live preview engine.
+ *
+ * - Linked pitch (classic "slowed"): AudioBufferSourceNode.playbackRate.
+ * - "Keep original pitch" or a semitone offset: SoundTouch (PitchShifter).
+ *
+ * Playback position is tracked as `offset` (source seconds) at context time
+ * `startedAt`; whenever the speed changes mid-play the pair is re-based so the
+ * playhead never jumps.
  */
 export class AudioEngine {
   private ctx: AudioContext
   private graph: EffectGraph | null = null
+  private graphPromise: Promise<void> | null = null
   private source: AudioBufferSourceNode | null = null
   private shifter: PitchShifter | null = null
   private settings: RemixSettings
   private bypass = false
-  private state: EngineState = {
-    buffer: null,
-    playing: false,
-    startedAt: 0,
-    offset: 0,
-    duration: 0
-  }
-  private lastDecay: number
-  private lastPreDelay: number
+  private buf: AudioBuffer | null = null
+  private playing = false
+  private startedAt = 0
+  private offset = 0
+  private rate = 1
+  private appliedDecay: number
+  private appliedPreDelay: number
+  private irTimer: number | null = null
+  private irGeneration = 0
   private onEndedCallback: (() => void) | null = null
   private analyser: AnalyserNode
   private volumeGain: GainNode
+  private disposed = false
 
   constructor(settings: RemixSettings) {
-    this.ctx = new AudioContext()
+    this.ctx = new AudioContext({ latencyHint: 'playback' })
     this.settings = settings
-    this.lastDecay = settings.decaySeconds
-    this.lastPreDelay = settings.preDelaySeconds
+    this.appliedDecay = settings.decaySeconds
+    this.appliedPreDelay = settings.preDelaySeconds
     this.analyser = this.ctx.createAnalyser()
     this.analyser.fftSize = 2048
+    this.analyser.smoothingTimeConstant = 0.8
     this.volumeGain = this.ctx.createGain()
-    this.volumeGain.gain.value = 1
+    this.analyser.connect(this.volumeGain)
+    this.volumeGain.connect(this.ctx.destination)
   }
 
   get context(): AudioContext {
@@ -60,31 +62,34 @@ export class AudioEngine {
   }
 
   get isPlaying(): boolean {
-    return this.state.playing
+    return this.playing
   }
 
-  get currentTime(): number {
-    if (!this.state.playing) return this.state.offset
-    const rate = this.effectiveTempo()
-    const elapsed = (this.ctx.currentTime - this.state.startedAt) * rate
-    return Math.min(this.state.offset + elapsed, this.state.duration)
+  get isDisposed(): boolean {
+    return this.disposed
   }
 
   get duration(): number {
-    return this.state.duration
+    return this.buf?.duration ?? 0
   }
 
   get buffer(): AudioBuffer | null {
-    return this.state.buffer
+    return this.buf
+  }
+
+  /** Position in source-track seconds. */
+  get currentTime(): number {
+    if (!this.playing) return this.offset
+    const elapsed = (this.ctx.currentTime - this.startedAt) * this.rate
+    return Math.min(this.offset + elapsed, this.duration)
   }
 
   onEnded(cb: (() => void) | null): void {
     this.onEndedCallback = cb
   }
 
-  private effectiveTempo(): number {
-    if (this.bypass) return 1
-    return this.settings.playbackRate
+  private targetRate(): number {
+    return this.bypass ? 1 : this.settings.playbackRate
   }
 
   private needsSoundTouch(): boolean {
@@ -95,210 +100,211 @@ export class AudioEngine {
     )
   }
 
-  private pitchRatio(): number {
-    return Math.pow(2, this.settings.pitchSemitones / 12)
-  }
-
-  async initGraph(): Promise<void> {
-    if (this.graph) {
-      this.graph.dispose()
+  initGraph(): Promise<void> {
+    if (this.graph) return Promise.resolve()
+    if (!this.graphPromise) {
+      this.graphPromise = buildEffectGraph(this.ctx, this.settings).then((graph) => {
+        if (this.disposed) {
+          graph.dispose()
+          return
+        }
+        this.graph = graph
+        graph.output.connect(this.analyser)
+        applyRemixSettings(graph, this.settings, this.bypass)
+        this.appliedDecay = this.settings.decaySeconds
+        this.appliedPreDelay = this.settings.preDelaySeconds
+      })
     }
-    this.graph = await buildEffectGraph(this.ctx, this.settings)
-    this.graph.output.connect(this.analyser)
-    this.analyser.connect(this.volumeGain)
-    this.volumeGain.connect(this.ctx.destination)
-    applyRemixSettings(this.graph, this.settings, this.bypass)
+    return this.graphPromise
   }
 
   setVolume(volume: number): void {
     const v = Math.min(1, Math.max(0, volume))
-    this.volumeGain.gain.value = v
+    this.volumeGain.gain.setTargetAtTime(v, this.ctx.currentTime, 0.015)
   }
 
   async loadBuffer(buffer: AudioBuffer): Promise<void> {
-    this.stop()
-    this.state.buffer = buffer
-    this.state.duration = buffer.duration
-    this.state.offset = 0
-    if (!this.graph) await this.initGraph()
+    this.stopNodes()
+    this.playing = false
+    this.buf = buffer
+    this.offset = 0
+    await this.initGraph()
   }
 
-  async updateSettings(settings: RemixSettings): Promise<void> {
-    const wasPlaying = this.state.playing
+  unload(): void {
+    this.stopNodes()
+    this.playing = false
+    this.buf = null
+    this.offset = 0
+  }
+
+  /** Apply new settings and/or A/B bypass without interrupting playback when possible. */
+  updateSettings(settings: RemixSettings, bypass = this.bypass): void {
+    const wasST = this.needsSoundTouch()
     const time = this.currentTime
-    const irChanged =
-      settings.decaySeconds !== this.lastDecay ||
-      settings.preDelaySeconds !== this.lastPreDelay
-    const prevNeedsST = this.needsSoundTouch()
-
     this.settings = settings
-    const nextNeedsST = this.needsSoundTouch()
-    const pathChanged = prevNeedsST !== nextNeedsST
-    // Only rebuild playback when switching BufferSource ↔ SoundTouch
-    const willRestart = Boolean(wasPlaying && this.state.buffer && pathChanged)
+    this.bypass = bypass
 
-    if (!this.graph) {
-      await this.initGraph()
-    } else {
-      applyRemixSettings(this.graph, settings, this.bypass)
-      if (irChanged) {
-        await updateConvolverImpulse(
-          this.graph,
-          this.ctx,
-          settings.decaySeconds,
-          settings.preDelaySeconds
-        )
-        this.lastDecay = settings.decaySeconds
-        this.lastPreDelay = settings.preDelaySeconds
-      }
-    }
+    if (this.graph) applyRemixSettings(this.graph, settings, bypass)
+    this.scheduleImpulseUpdate()
 
-    if (willRestart) {
-      this.stopInternal(false)
-      this.state.offset = time
-      await this.play(this.state.offset)
+    if (!this.playing || !this.buf) {
+      this.rate = this.targetRate()
       return
     }
 
-    if (this.shifter && nextNeedsST) {
+    // Switching between BufferSource ↔ SoundTouch needs a new source node.
+    if (wasST !== this.needsSoundTouch()) {
+      this.startNodes(time)
+      return
+    }
+
+    // Same path: re-base the clock, then retune in place.
+    this.offset = time
+    this.startedAt = this.ctx.currentTime
+    this.rate = this.targetRate()
+    if (this.shifter) {
       this.applyShifterParams(this.shifter)
-    } else if (this.source && !nextNeedsST) {
-      this.source.playbackRate.value = this.bypass ? 1 : settings.playbackRate
+    } else if (this.source) {
+      this.source.playbackRate.setValueAtTime(this.rate, this.ctx.currentTime)
     }
   }
 
-  setBypass(bypass: boolean): void {
-    this.bypass = bypass
-    if (this.graph) {
-      applyRemixSettings(this.graph, this.settings, bypass)
+  /** Regenerating the reverb IR is expensive — debounce and drop stale results. */
+  private scheduleImpulseUpdate(): void {
+    const { decaySeconds, preDelaySeconds } = this.settings
+    if (
+      decaySeconds === this.appliedDecay &&
+      preDelaySeconds === this.appliedPreDelay
+    ) {
+      return
     }
+    if (this.irTimer !== null) window.clearTimeout(this.irTimer)
+    this.irTimer = window.setTimeout(() => {
+      this.irTimer = null
+      const graph = this.graph
+      if (!graph || this.disposed) return
+      const gen = ++this.irGeneration
+      const d = this.settings.decaySeconds
+      const p = this.settings.preDelaySeconds
+      void updateConvolverImpulse(graph, this.ctx, d, p).then(() => {
+        if (gen !== this.irGeneration) return
+        this.appliedDecay = d
+        this.appliedPreDelay = p
+      })
+    }, 160)
   }
 
   private applyShifterParams(shifter: PitchShifter): void {
-    if (this.bypass) {
-      shifter.tempo = 1
-      shifter.pitch = 1
-      return
-    }
-    shifter.tempo = this.settings.playbackRate
-    // When preservesPitch: tempo changes, pitch stays (plus semitone offset)
-    // When not: classic linked pitch is handled by BufferSource path instead
-    shifter.pitch = this.pitchRatio()
+    const { tempo, pitch } = pitchTempoFor(this.settings, this.bypass)
+    shifter.tempo = tempo
+    shifter.pitch = pitch
   }
 
   async play(fromOffset?: number): Promise<void> {
-    if (!this.state.buffer || !this.graph) return
+    if (!this.buf) return
+    await this.initGraph()
+    if (!this.graph || this.disposed) return
     if (this.ctx.state === 'suspended') await this.ctx.resume()
 
-    this.stopInternal(false)
-    let offset = fromOffset ?? this.state.offset
-    // Play at end → restart from beginning (common media-player UX)
-    if (this.state.duration > 0 && offset >= this.state.duration - 0.05) {
-      offset = 0
+    let offset = fromOffset ?? this.offset
+    if (this.duration > 0 && offset >= this.duration - 0.05) offset = 0
+    this.startNodes(offset)
+  }
+
+  private startNodes(offset: number): void {
+    const buffer = this.buf
+    const graph = this.graph
+    if (!buffer || !graph) return
+    this.stopNodes()
+    this.offset = Math.max(0, Math.min(offset, buffer.duration))
+    this.rate = this.targetRate()
+
+    const finish = (): void => {
+      this.stopNodes()
+      this.playing = false
+      this.offset = this.duration
+      this.onEndedCallback?.()
     }
-    this.state.offset = offset
 
     if (this.needsSoundTouch()) {
-      const shifter = new PitchShifter(this.ctx, this.state.buffer, 4096, () => {
-        if (this.shifter === shifter) {
-          this.state.playing = false
-          this.state.offset = this.state.duration
-          this.shifter = null
-          this.onEndedCallback?.()
-        }
+      const shifter = new PitchShifter(this.ctx, buffer, 4096, () => {
+        if (this.shifter === shifter) finish()
       })
       this.applyShifterParams(shifter)
-      shifter.connect(this.graph.input)
-      // Setter expects 0–1 fraction (getter returns 0–100 — do not mix them)
-      if (offset > 0 && this.state.duration > 0) {
-        shifter.percentagePlayed = offset / this.state.duration
+      if (this.offset > 0 && buffer.duration > 0) {
+        // Setter takes a 0–1 fraction (the getter returns 0–100).
+        shifter.percentagePlayed = this.offset / buffer.duration
       }
-      shifter.on('play', (detail: { timePlayed: number; percentagePlayed: number }) => {
-        // percentagePlayed is 0–100 from soundtouchjs getter
-        if (detail.percentagePlayed >= 99.9) {
-          try {
-            shifter.disconnect()
-          } catch {
-            // ignore
-          }
-          if (this.shifter === shifter) {
-            this.shifter = null
-            this.state.playing = false
-            this.state.offset = this.state.duration
-            this.onEndedCallback?.()
-          }
-        }
+      shifter.on('play', (detail: { percentagePlayed: number }) => {
+        if (this.shifter === shifter && detail.percentagePlayed >= 99.9) finish()
       })
+      shifter.connect(graph.input)
       this.shifter = shifter
     } else {
       const source = this.ctx.createBufferSource()
-      source.buffer = this.state.buffer
-      source.playbackRate.value = this.bypass ? 1 : this.settings.playbackRate
-      source.connect(this.graph.input)
+      source.buffer = buffer
+      source.playbackRate.value = this.rate
+      source.connect(graph.input)
       source.onended = () => {
-        if (this.source === source) {
-          this.state.playing = false
-          this.state.offset = this.state.duration
-          this.source = null
-          this.onEndedCallback?.()
-        }
+        if (this.source === source) finish()
       }
-      source.start(0, offset)
+      source.start(0, this.offset)
       this.source = source
     }
 
-    this.state.startedAt = this.ctx.currentTime
-    this.state.playing = true
+    this.startedAt = this.ctx.currentTime
+    this.playing = true
   }
 
   pause(): void {
-    if (!this.state.playing) return
+    if (!this.playing) return
     const t = this.currentTime
-    this.stopInternal(false)
-    this.state.offset = t
-    this.state.playing = false
-  }
-
-  stop(): void {
-    this.stopInternal(false)
-    this.state.offset = 0
-    this.state.playing = false
+    this.stopNodes()
+    this.offset = t
+    this.playing = false
   }
 
   async seek(time: number): Promise<void> {
-    const clamped = Math.max(0, Math.min(time, this.state.duration))
-    const wasPlaying = this.state.playing
-    this.stopInternal(false)
-    this.state.offset = clamped
-    if (wasPlaying) await this.play(clamped)
+    const clamped = Math.max(0, Math.min(time, this.duration))
+    if (this.playing) {
+      this.startNodes(clamped)
+    } else {
+      this.offset = clamped
+    }
   }
 
-  private stopInternal(_resetOffset: boolean): void {
+  private stopNodes(): void {
     if (this.source) {
+      const s = this.source
+      this.source = null
+      s.onended = null
       try {
-        this.source.onended = null
-        this.source.stop()
-        this.source.disconnect()
+        s.stop()
       } catch {
         // already stopped
       }
-      this.source = null
+      s.disconnect()
     }
     if (this.shifter) {
+      const sh = this.shifter
+      this.shifter = null
       try {
-        this.shifter.disconnect()
+        sh.off()
+        sh.disconnect()
       } catch {
         // ignore
       }
-      this.shifter = null
     }
-    this.state.playing = false
   }
 
   async dispose(): Promise<void> {
-    this.stop()
+    if (this.disposed) return
+    this.disposed = true
+    if (this.irTimer !== null) window.clearTimeout(this.irTimer)
+    this.unload()
     this.graph?.dispose()
     this.graph = null
-    await this.ctx.close()
+    await this.ctx.close().catch(() => undefined)
   }
 }

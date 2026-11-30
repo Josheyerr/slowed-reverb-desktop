@@ -1,7 +1,7 @@
+import { useEffect } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { springSnappy, transitionBase } from '../../motion'
 import type { UpdateState } from '@shared/update'
-import './SettingsPanel.css'
 
 type Props = {
   open: boolean
@@ -20,6 +20,15 @@ export function SettingsPanel({
   onCheckUpdates,
   onRestart
 }: Props) {
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [open, onClose])
+
   const statusLabel = (() => {
     switch (updateState.status) {
       case 'checking':
@@ -110,6 +119,18 @@ export function SettingsPanel({
                 </motion.button>
               ) : null}
             </div>
+
+            <section className="settings-panel__credits" aria-label="Keyboard shortcuts">
+              <h3>Shortcuts</h3>
+              <dl className="shortcuts">
+                <dt>Space</dt><dd>Play / pause</dd>
+                <dt>← →</dt><dd>Skip 5 seconds</dd>
+                <dt>B</dt><dd>Compare with original</dd>
+                <dt>Ctrl+O</dt><dd>Add files</dd>
+                <dt>Ctrl+E</dt><dd>Export</dd>
+                <dt>Double-click slider</dt><dd>Reset it</dd>
+              </dl>
+            </section>
 
             <section className="settings-panel__credits" aria-label="Credits">
               <h3>Powered by</h3>
