@@ -19,6 +19,32 @@ let state: UpdateState = {
 }
 
 let checkTimer: ReturnType<typeof setInterval> | null = null
+let retryTimer: ReturnType<typeof setTimeout> | null = null
+const RETRY_DELAY_MS = 3 * 60 * 1000
+
+/** Turn electron-updater's multi-line HTTP dumps into one readable sentence. */
+export function friendlyUpdateError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '')
+  if (/latest\.yml/i.test(raw) && /404/.test(raw)) {
+    return 'A new release is still being uploaded — try again in a few minutes.'
+  }
+  if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ERR_INTERNET_DISCONNECTED|net::/i.test(raw)) {
+    return "Couldn't reach GitHub — check your internet connection."
+  }
+  if (/(403|429)|rate limit/i.test(raw)) {
+    return 'GitHub is rate-limiting update checks — try again later.'
+  }
+  const first = raw.split('\n')[0].replace(/\s*HttpError:.*$/, '').trim()
+  return first.length > 140 ? `${first.slice(0, 137)}…` : first || 'Update check failed.'
+}
+
+function scheduleRetry(): void {
+  if (retryTimer || !app.isPackaged) return
+  retryTimer = setTimeout(() => {
+    retryTimer = null
+    void autoUpdater.checkForUpdates().catch(() => undefined)
+  }, RETRY_DELAY_MS)
+}
 
 function broadcast(channel: string, payload?: unknown): void {
   for (const win of BrowserWindow.getAllWindows()) {
@@ -47,8 +73,9 @@ export function registerUpdaterIpc(): void {
       const result = await autoUpdater.checkForUpdates()
       return { ok: true, updateInfo: result?.updateInfo ?? null }
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
+      const message = friendlyUpdateError(err)
       setState({ status: 'error', error: message })
+      scheduleRetry()
       return { ok: false, reason: message }
     }
   })
@@ -128,10 +155,9 @@ export function initAutoUpdater(): void {
   })
 
   autoUpdater.on('error', (err: Error) => {
-    setState({
-      status: 'error',
-      error: err?.message || String(err)
-    })
+    console.error('Auto-update error:', err)
+    setState({ status: 'error', error: friendlyUpdateError(err) })
+    scheduleRetry()
   })
 
   setTimeout(() => {
@@ -143,6 +169,7 @@ export function initAutoUpdater(): void {
   }, CHECK_INTERVAL_MS)
 
   app.on('will-quit', () => {
+    if (retryTimer) clearTimeout(retryTimer)
     if (checkTimer) clearInterval(checkTimer)
   })
 }

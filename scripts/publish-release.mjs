@@ -6,6 +6,7 @@
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
+import { readFileSync } from 'node:fs'
 import { loadProjectEnv } from './load-env.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -71,4 +72,31 @@ process.env.ELECTRON_BUILDER_COMPRESSION_LEVEL = '9'
 process.env.ELECTRON_BUILDER_7Z_FILTER = 'BCJ2'
 
 run('npm', ['run', 'build'])
-run('npx', ['electron-builder', '--win', 'nsis', '--publish', 'always'])
+// Upload as a DRAFT first. If the release goes public before latest.yml has
+// finished uploading, installed apps that check in that window get a 404.
+run('npx', [
+  'electron-builder',
+  '--win',
+  'nsis',
+  '--publish',
+  'always',
+  '-c.publish.releaseType=draft'
+])
+
+const { version } = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'))
+const repo = `${process.env.UPDATE_OWNER}/${process.env.UPDATE_REPO}`
+const tag = `v${version}`
+const view = spawnSync(
+  'gh',
+  ['release', 'view', tag, '-R', repo, '--json', 'assets', '-q', '.assets[].name'],
+  { cwd: root, encoding: 'utf8', shell: true, env: process.env }
+)
+const assets = (view.stdout || '').split(/\s+/).filter(Boolean)
+const needed = ['latest.yml', `slowed-reverb-desktop-setup-${version}.exe`]
+const missing = needed.filter((n) => !assets.includes(n))
+if (view.status !== 0 || missing.length) {
+  console.error(`Draft ${tag} is missing ${missing.join(', ') || 'assets'} — leaving it as a draft.`)
+  process.exit(1)
+}
+run('gh', ['release', 'edit', tag, '-R', repo, '--draft=false', '--latest'])
+console.log(`Published ${tag} (all update files present).`)
