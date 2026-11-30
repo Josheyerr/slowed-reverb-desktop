@@ -13,6 +13,7 @@ import { Icon } from './components/ui/Icon'
 import { isLikelyAudioPath } from '@shared/audioFormats'
 import type { UpdateState } from '@shared/update'
 import logo from './assets/logo.png'
+import { hideBootSplash } from './bootSplash'
 
 const IDLE_UPDATE: UpdateState = {
   status: 'idle',
@@ -82,6 +83,7 @@ function AppShell() {
         if (!engine.isDisposed) setAnalyser(engine.analyserNode)
       })
       .catch((err) => console.error('Audio init failed', err))
+      .finally(hideBootSplash)
 
     return () => {
       engine.onEnded(null)

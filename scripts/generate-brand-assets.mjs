@@ -1,5 +1,6 @@
 /**
  * Generates icon.ico + installerSidebar.bmp from build/logo-source.png (or icon.png).
+ * Regenerate the source art with: python scripts/make-icon.py build/logo-source.png
  * Run: npm run assets:brand
  */
 import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync } from 'fs'
@@ -27,18 +28,34 @@ if (!sourcePath) {
 
 const src = PNG.sync.read(readFileSync(sourcePath))
 
-function resizeNearest(srcPng, size) {
+/** Area-average (box filter) downscale with premultiplied alpha — clean small icons. */
+function resizeArea(srcPng, size) {
   const out = new PNG({ width: size, height: size })
+  const sx = srcPng.width / size
+  const sy = srcPng.height / size
   for (let y = 0; y < size; y++) {
+    const y0 = Math.floor(y * sy)
+    const y1 = Math.max(y0 + 1, Math.floor((y + 1) * sy))
     for (let x = 0; x < size; x++) {
-      const sx = Math.min(srcPng.width - 1, Math.floor((x / size) * srcPng.width))
-      const sy = Math.min(srcPng.height - 1, Math.floor((y / size) * srcPng.height))
-      const si = (srcPng.width * sy + sx) << 2
+      const x0 = Math.floor(x * sx)
+      const x1 = Math.max(x0 + 1, Math.floor((x + 1) * sx))
+      let r = 0, g = 0, b = 0, a = 0, n = 0
+      for (let yy = y0; yy < y1; yy++) {
+        for (let xx = x0; xx < x1; xx++) {
+          const i = (srcPng.width * yy + xx) << 2
+          const al = srcPng.data[i + 3]
+          r += srcPng.data[i] * al
+          g += srcPng.data[i + 1] * al
+          b += srcPng.data[i + 2] * al
+          a += al
+          n++
+        }
+      }
       const di = (size * y + x) << 2
-      out.data[di] = srcPng.data[si]
-      out.data[di + 1] = srcPng.data[si + 1]
-      out.data[di + 2] = srcPng.data[si + 2]
-      out.data[di + 3] = srcPng.data[si + 3]
+      out.data[di] = a ? Math.round(r / a) : 0
+      out.data[di + 1] = a ? Math.round(g / a) : 0
+      out.data[di + 2] = a ? Math.round(b / a) : 0
+      out.data[di + 3] = Math.round(a / n)
     }
   }
   return out
@@ -106,51 +123,52 @@ function writeBmp24(path, width, height, getPixel) {
 }
 
 // icon.png (512) for electron-builder + renderer
-const icon512 = resizeNearest(src, 512)
+const icon512 = resizeArea(src, 512)
 const icon512Buf = PNG.sync.write(icon512)
 writeFileSync(join(buildDir, 'icon.png'), icon512Buf)
 copyFileSync(join(buildDir, 'icon.png'), join(rendererAssets, 'logo.png'))
 
 const sizes = [16, 24, 32, 48, 64, 128, 256]
-const pngs = sizes.map((s) => PNG.sync.write(resizeNearest(src, s)))
+const pngs = sizes.map((s) => PNG.sync.write(resizeArea(src, s)))
 writeFileSync(join(buildDir, 'icon.ico'), pngToIco(pngs))
 
 // NSIS sidebar: 164×314, branded background + centered logo
 const SW = 164
 const SH = 314
-const logo = resizeNearest(src, 120)
+const logo = resizeArea(src, 120)
 writeBmp24(join(buildDir, 'installerSidebar.bmp'), SW, SH, (x, y) => {
-  // deep bg with mint radial glow
+  // deep plum vertical gradient with a lilac glow behind the logo
+  const t = y / SH
+  let r = 34 + (11 - 34) * t
+  let g = 24 + (9 - 24) * t
+  let b = 56 + (18 - 56) * t
   const cx = SW / 2
-  const cy = SH * 0.42
+  const cy = SH * 0.28 + 60
   const dx = (x - cx) / SW
   const dy = (y - cy) / SH
-  const dist = Math.sqrt(dx * dx + dy * dy)
-  const glow = Math.max(0, 1 - dist * 1.8)
-  let r = Math.round(7 + glow * 18)
-  let g = Math.round(7 + glow * 40)
-  let b = Math.round(10 + glow * 28)
+  const glow = Math.max(0, 1 - Math.sqrt(dx * dx + dy * dy) * 2.6)
+  r += glow * 40
+  g += glow * 30
+  b += glow * 60
 
-  // place logo
   const lx = Math.floor((SW - logo.width) / 2)
   const ly = Math.floor(SH * 0.28)
   if (x >= lx && x < lx + logo.width && y >= ly && y < ly + logo.height) {
     const li = (logo.width * (y - ly) + (x - lx)) << 2
     const a = logo.data[li + 3] / 255
-    if (a > 0.05) {
-      r = Math.round(r * (1 - a) + logo.data[li] * a)
-      g = Math.round(g * (1 - a) + logo.data[li + 1] * a)
-      b = Math.round(b * (1 - a) + logo.data[li + 2] * a)
-    }
+    r = r * (1 - a) + logo.data[li] * a
+    g = g * (1 - a) + logo.data[li + 1] * a
+    b = b * (1 - a) + logo.data[li + 2] * a
   }
 
-  // mint accent bar at bottom
-  if (y > SH - 8) {
-    r = 61
-    g = 222
-    b = 168
+  // lilac → peach accent bar at the bottom
+  if (y > SH - 6) {
+    const u = x / SW
+    r = 182 + (255 - 182) * u
+    g = 156 + (179 - 156) * u
+    b = 255 + (138 - 255) * u
   }
-  return [r, g, b]
+  return [Math.round(r), Math.round(g), Math.round(b)]
 })
 
 console.log('Wrote build/icon.png, build/icon.ico, build/installerSidebar.bmp, src/renderer/src/assets/logo.png')

@@ -1,6 +1,6 @@
 {
   "name": "slowed-reverb-desktop",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "Local audio remixer — slowed + reverb, bass boost, EQ, pitch/tempo",
   "main": "./out/main/index.js",
   "author": "SlowedAndReverb",

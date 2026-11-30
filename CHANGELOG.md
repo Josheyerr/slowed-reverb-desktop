@@ -5,6 +5,13 @@ All notable changes to **Slowed + Reverb** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.10] — 2026-11-29
+
+### Changed
+- New app icon — a crescent moon with reverb ripples, in the app's lilac → peach colours. Also used for the installer, taskbar, desktop shortcut and Start menu.
+- New loading animation when the app opens. It appears instantly and fades into the app as soon as the audio engine is ready.
+- Installer sidebar art matches the new look.
+
 ## [1.0.9] — 2026-11-29
 
 ### Fixed
